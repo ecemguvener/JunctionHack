@@ -7,7 +7,9 @@ thread pool and a slow servo does not block the event loop.
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
+import os
 from contextlib import asynccontextmanager
 from typing import Callable, Literal
 
@@ -130,6 +132,22 @@ def create_app(config: Config, bus_factory: BusFactory | None = None, *,
     app.state.config = config
     app.state.arms = arms
 
+    api_token = os.environ.get("ARMD_API_TOKEN", "").strip()
+
+    def _authorized_header(header_value: str | None) -> bool:
+        if not api_token:
+            return True
+        if not header_value or not header_value.startswith("Bearer "):
+            return False
+        supplied = header_value[len("Bearer "):].strip()
+        return hmac.compare_digest(supplied, api_token)
+
+    @app.middleware("http")
+    async def _require_bearer_token(request: Request, call_next):
+        if request.url.path != "/health" and not _authorized_header(request.headers.get("authorization")):
+            return JSONResponse(status_code=401, content={"error": "unauthorized", "detail": "valid bearer token required"})
+        return await call_next(request)
+
     # --- error handlers ------------------------------------------------------
 
     @app.exception_handler(ArmApiError)
@@ -153,7 +171,7 @@ def create_app(config: Config, bus_factory: BusFactory | None = None, *,
     async def _internal_error(request: Request, exc: Exception):
         log.exception("internal error on %s %s", request.method, request.url.path)
         return JSONResponse(status_code=500, content={"error": "internal_error",
-                                                      "detail": f"{type(exc).__name__}: {exc}"})
+                                                      "detail": "internal server error"})
 
     def get_arm(name: str) -> Arm:
         arm = arms.get(name)
@@ -234,6 +252,9 @@ def create_app(config: Config, bus_factory: BusFactory | None = None, *,
 
     @app.websocket("/arms/{arm}/stream")
     async def stream(ws: WebSocket, arm: str, hz: float = 10.0):
+        if not _authorized_header(ws.headers.get("authorization")):
+            await ws.close(code=1008)
+            return
         await ws.accept()
         a = arms.get(arm)
         if a is None:
